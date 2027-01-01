@@ -11,7 +11,8 @@ from pathlib import Path
 import openpyxl, pandas as pd, requests
 
 SHEET = sys.argv[1] if len(sys.argv) > 1 else ""
-YEARS = range(1985, 1997)
+MISSING = {1995}  # no 1994-95 tabs in the workbook; empty this if added
+YEARS = [y for y in range(1985, 1997) if y not in MISSING]
 HERE = Path(__file__).parent
 RAW, OUT = HERE / "raw", HERE / "player_team_seasons.csv"
 RAW.mkdir(exist_ok=True)
@@ -89,7 +90,7 @@ for ws in openpyxl.load_workbook(io.BytesIO(data), data_only=True):
         print(f"{ws.title}: skipped (pooled or no table)")
         continue
     text = " ".join(str(c) for r in rows for c in r)
-    found = (re.findall(r"(19\d\d)\s*[\u2013\u2014-]\s*\d\d\s+NBA", text)
+    found = (re.findall(r"(19\d\d)\s*[\u2013\u2014-]\s*\d\d\s+NBA\s+season", text)
              or re.findall(r"(19\d\d)\s*[\u2013\u2014-]\s*\d\d(?!\d)", text))
     if not found:
         raise SystemExit(f"{ws.title}: no season found")
@@ -110,7 +111,7 @@ for ws in openpyxl.load_workbook(io.BytesIO(data), data_only=True):
 for label, group in (("player", players), ("validation", vals)):
     got = sorted(int(d["year"].iloc[0]) for d in group)
     if got != list(YEARS):
-        raise SystemExit(f"{label} tabs cover {got}, expected 1985-1996 once each")
+        raise SystemExit(f"{label} tabs cover {got}, expected {list(YEARS)} once each")
 df = pd.concat(players, ignore_index=True)
 df["team"] = df["tm"].map(code)
 n = len(df)
@@ -125,29 +126,28 @@ val = pd.concat(vals, ignore_index=True)
 val["team"] = val["team_name"].map(code)
 df = join(df, val.drop(columns="team_name"), "Validation")
 
-# 4. Full-season team stats
-def bbr(year):
-    html = fetch(f"https://www.basketball-reference.com/leagues/NBA_{year}.html",
-                 RAW / f"bbr_{year}.html").decode("utf-8", "replace")
-    html = html.replace("<!--", "").replace("-->", "")
-    out = None
-    for tid, pre in (("advanced-team", "bbr_"), ("totals-team", "bbr_tot_"),
-                     ("totals-opponent", "bbr_opp_")):
-        t = pd.read_html(io.StringIO(html), attrs={"id": tid})[0]
-        if isinstance(t.columns, pd.MultiIndex):
-            t.columns = [b if "Unnamed" in a else f"{a} {b}" for a, b in t.columns]
-        t = t[[c for c in t.columns if "Unnamed" not in c and c != "Rk"]]
-        t = t[t["Team"].notna() & ~t["Team"].isin(["League Average", "Team"])].copy()
-        t["team"] = t.pop("Team").map(code)
-        t = t.rename(columns={c: pre + c.replace(" ", "_") for c in t if c != "team"})
-        out = t if out is None else out.merge(t, on="team", validate="1:1")
-    return out.assign(year=year)
-df = join(df, pd.concat([bbr(y) for y in YEARS], ignore_index=True), "Basketball Ref")
+# 4. Full-season team stats: Basketball Reference data via Sumitro Datta's
+# GitHub CSVs, because Basketball Reference blocks scripts (HTTP 403)
+DATA = ("https://raw.githubusercontent.com/sumitrodatta/"
+        "bball-reference-datasets/master/Data/")
+def team_stats(name, pre):
+    t = pd.read_csv(io.BytesIO(fetch(DATA + name.replace(" ", "%20"), RAW / name)))
+    t = t[t["season"].isin(YEARS) & (t["lg"] == "NBA")
+          & (t["team"] != "League Average")].copy()
+    t["team"] = t["abbreviation"].map(code)
+    t = t.rename(columns={"season": "year"}).drop(columns=["lg", "abbreviation"])
+    if pre != "bbr_":
+        t = t.drop(columns="playoffs")
+    return t.rename(columns={c: pre + c.removeprefix("opp_") if pre == "bbr_opp_"
+                             else pre + c for c in t if c not in KEY})
+for name, pre in (("Team Summaries.csv", "bbr_"), ("Team Totals.csv", "bbr_tot_"),
+                  ("Opponent Totals.csv", "bbr_opp_")):
+    df = join(df, team_stats(name, pre), name)
 
 # 5. Final checks and save
-bad = df[df["val_actual_w"] != pd.to_numeric(df["bbr_W"])]
+bad = df[df["val_actual_w"] != pd.to_numeric(df["bbr_w"])]
 print("Sheet vs BBR wins that differ:",
-      bad[KEY + ["val_actual_w", "bbr_W"]].drop_duplicates().to_string() if len(bad) else "none")
-assert len(df) == n and df["bbr_SRS"].notna().all()
+      bad[KEY + ["val_actual_w", "bbr_w"]].drop_duplicates().to_string() if len(bad) else "none")
+assert len(df) == n and df["bbr_srs"].notna().all()
 df.to_csv(OUT, index=False)
 print(f"Saved {len(df)} rows x {df.shape[1]} columns: {OUT}")
